@@ -1,0 +1,22 @@
+
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    OUTPUT_DIR=/app/output
+
+WORKDIR /app
+
+RUN useradd --uid 1000 --create-home appuser \
+    && mkdir -p /app/output \
+    && chown -R appuser:appuser /app
+
+ONBUILD USER root
+ONBUILD COPY requirements.txt .
+ONBUILD RUN pip install --no-cache-dir -r requirements.txt
+ONBUILD COPY --chown=appuser:appuser . .
+ONBUILD USER appuser
+
+USER appuser
+
+CMD ["python", "-m", "app.main"]
