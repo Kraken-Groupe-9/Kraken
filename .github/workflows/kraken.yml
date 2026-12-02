@@ -31,6 +31,17 @@ jobs:
           TYPE=$(python3 .kraken/scripts/detect.py .)
           echo "type=$TYPE" >> "$GITHUB_OUTPUT"
 
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install manifest validation dependencies
+        run: pip install -r .kraken/requirements.txt
+
+      - name: Validate manifest
+        run: python .kraken/scripts/validate_manifest.py kraken.yml
+
   
   lint-test:
     needs: detect
