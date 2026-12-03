@@ -1,0 +1,38 @@
+
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kraken job manifest",
+  "description": "Configuration of a scheduled Kraken job",
+  "type": "object",
+  "required": ["schedule"],
+  "additionalProperties": false,
+  "properties": {
+    "schedule": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Cron expression"
+    },
+    "retries": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0
+    },
+    "retry_delay_minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 5
+    },
+    "timeout_minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 60
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    }
+  }
+}

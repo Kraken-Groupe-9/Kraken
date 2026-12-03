@@ -7,103 +7,299 @@ on:
         required: false
 
 jobs:
-  lint-test:
+
+  detect:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+
+    outputs:
+      type: ${{ steps.detect.outputs.type }}
+
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - name: Checkout job
+        uses: actions/checkout@v7
+
+      - name: Checkout Kraken
+        uses: actions/checkout@v7
+        with:
+          repository: Kraken-Groupe-9/kraken
+          ref: ${{ job.workflow_sha }}
+          path: .kraken
+
+      - name: Detect job type
+        id: detect
+        run: |
+          TYPE=$(python3 .kraken/scripts/detect.py .)
+          echo "type=$TYPE" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
-      - run: pip install -r requirements-dev.txt
-      - run: ruff check .
-      - run: pytest -q --junitxml=reports/junit.xml
-      - uses: actions/upload-artifact@v7
-        if: always()
+
+      - name: Install manifest validation dependencies
+        run: pip install -r .kraken/requirements.txt
+
+      - name: Validate manifest
+        run: python .kraken/scripts/validate_manifest.py kraken.yml
+
+  
+  lint-test:
+    needs: detect
+    runs-on: ubuntu-latest
+
+    env:
+      JOB_TYPE: ${{ needs.detect.outputs.type }}
+      DBT_PROFILES_DIR: ${{ github.workspace }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
         with:
-          name: test-report
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          case "$JOB_TYPE" in
+            python)
+              pip install ruff pytest
+              ;;
+            dbt)
+              pip install dbt-duckdb sqlfluff
+              ;;
+            notebook)
+              pip install nbqa ruff papermill ipykernel
+              ;;
+          esac
+
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+
+          if [ -f requirements-dev.txt ]; then
+            pip install -r requirements-dev.txt
+          fi
+
+      - name: Lint
+        run: |
+          case "$JOB_TYPE" in
+            python)
+              ruff check .
+              ;;
+            dbt)
+              sqlfluff lint models --dialect duckdb
+              ;;
+            notebook)
+              nbqa ruff main.ipynb
+              ;;
+          esac
+
+      - name: Tests
+        run: |
+          mkdir -p reports
+
+          case "$JOB_TYPE" in
+            python)
+              pytest -q --junitxml=reports/junit.xml
+              ;;
+            dbt)
+              dbt build
+              ;;
+            notebook)
+              papermill main.ipynb reports/executed.ipynb -k python3
+              ;;
+          esac
+
+      - name: Upload Python test report
+        if: ${{ always() && env.JOB_TYPE == 'python' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-test-report
           path: reports/junit.xml
 
+      - name: Upload dbt artifacts
+        if: ${{ always() && env.JOB_TYPE == 'dbt' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: dbt-test-report
+          path: target/*.json
+
+      - name: Upload executed notebook
+        if: ${{ always() && env.JOB_TYPE == 'notebook' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: notebook-test-report
+          path: reports/executed.ipynb
+
+
+  
   build-push:
-    needs: lint-test
+    needs: [detect, lint-test]
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    env:
+      JOB_TYPE: ${{ needs.detect.outputs.type }}
+
     steps:
-      - uses: actions/checkout@v7
-      - name: Nom d'image en minuscules (GHCR l'exige)
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-      - uses: docker/login-action@v4
-        if: github.ref == 'refs/heads/main'
+      - name: Checkout job
+        uses: actions/checkout@v7
+
+      - name: Checkout Kraken
+        uses: actions/checkout@v7
+        with:
+          repository: Kraken-Groupe-9/kraken
+          ref: ${{ job.workflow_sha }}
+          path: .kraken
+
+      - name: Select Dockerfile
+        id: dockerfile
+        run: |
+          if [ -f Dockerfile ]; then
+            FILE="Dockerfile"
+          else
+            FILE=".kraken/images/$JOB_TYPE/Dockerfile.standalone"
+          fi
+
+          cp "$FILE" /tmp/kraken-job.Dockerfile
+          rm -rf .kraken
+
+          echo "file=/tmp/kraken-job.Dockerfile" >> "$GITHUB_OUTPUT"
+
+      - name: Image name
+        id: image
+        run: |
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v7
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
         with:
           context: .
-          push: ${{ github.ref == 'refs/heads/main' }}
-          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          file: ${{ steps.dockerfile.outputs.file }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: ${{ steps.image.outputs.name }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
+
+  
   deploy:
     needs: build-push
-    if: github.ref == 'refs/heads/main'
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
     runs-on: ubuntu-latest
+
     permissions:
       contents: read
-    concurrency:
-      group: kraken-deploy-${{ github.repository_owner }}
-      cancel-in-progress: false
+
     steps:
-      - uses: actions/checkout@v7
-      - name: Kraken repo (render_dag.py)
+      - name: Checkout job
+        uses: actions/checkout@v7
+
+      - name: Check manifest
+        id: manifest
+        run: |
+          if [ -f kraken.yml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No manifest: deployment skipped."
+          fi
+
+      - name: Checkout Kraken
+        if: steps.manifest.outputs.exists == 'true'
         uses: actions/checkout@v7
         with:
-          repository: ${{ github.repository_owner }}/kraken
-          path: kraken
-      - name: deployments repo (deploy key)
+          repository: Kraken-Groupe-9/kraken
+          ref: ${{ job.workflow_sha }}
+          path: .kraken
+
+      - name: Checkout deployments
+        if: steps.manifest.outputs.exists == 'true'
         uses: actions/checkout@v7
         with:
-          repository: ${{ github.repository_owner }}/deployments
+          repository: Kraken-Groupe-9/deployments
+          ref: main
           ssh-key: ${{ secrets.KRAKEN_DEPLOY_KEY }}
           path: deployments
-      - name: Rendre le DAG et le pousser
-        env:
-          DAG_ID: ${{ github.event.repository.name }}
-          IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}
+
+      - name: Setup Python
+        if: steps.manifest.outputs.exists == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Generate DAG
+        if: steps.manifest.outputs.exists == 'true'
         run: |
-          set -euo pipefail
-          if [ ! -f kraken.yml ]; then
-            echo "Pas de kraken.yml : pas de déploiement"
-            exit 0
-          fi
-          pip install -q pyyaml==6.0.3
-          python3 kraken/scripts/render_dag.py \
+          pip install -r .kraken/requirements.txt
+
+          DAG_ID="${GITHUB_REPOSITORY##*/}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}"
+
+          python .kraken/scripts/render_dag.py \
             --manifest kraken.yml \
             --dag-id "$DAG_ID" \
-            --image "${IMAGE,,}" \
+            --image "$IMAGE" \
             --commit "$GITHUB_SHA" \
             --out-dir deployments/dags
+
+      - name: Commit and push DAG
+        if: steps.manifest.outputs.exists == 'true'
+        run: |
+          SOURCE_DIR="$PWD"
+
           cd deployments
+
           git config user.name "kraken-bot"
           git config user.email "kraken-bot@users.noreply.github.com"
+
           git add dags/
+
           if git diff --cached --quiet; then
-            echo "DAG inchangé"
+            echo "No deployment changes."
             exit 0
           fi
-          git commit -m "deploy ${DAG_ID} ${GITHUB_SHA}"
-          for essai in 1 2 3; do
-            if git pull --rebase -q origin main && git push -q origin HEAD:main; then
-              echo "DAG poussé (essai $essai)"
+
+          git commit -m "deploy ${GITHUB_REPOSITORY##*/} ${GITHUB_SHA}"
+
+          for attempt in 1 2 3; do
+            LATEST_SHA=$(git -C "$SOURCE_DIR" ls-remote origin refs/heads/main | cut -f1)
+
+            if [ "$LATEST_SHA" != "$GITHUB_SHA" ]; then
+              echo "A newer commit exists on main. Deployment cancelled."
+              exit 1
+            fi
+
+            if git pull --rebase origin main && git push origin main; then
+              echo "Deployment successful."
               exit 0
             fi
+
             git rebase --abort 2>/dev/null || true
-            sleep 5
+            echo "Retry $attempt/3"
+            sleep 2
           done
-          echo "Échec du push vers deployments après 3 essais"
+
+          echo "Deployment failed after 3 attempts."
           exit 1
