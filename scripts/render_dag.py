@@ -12,7 +12,6 @@ from croniter import croniter
 from jsonschema import validate
 from jsonschema.exceptions import ValidationError
 
-
 TEMPLATE = """from datetime import datetime, timedelta
 
 from airflow.providers.docker.operators.docker import DockerOperator
