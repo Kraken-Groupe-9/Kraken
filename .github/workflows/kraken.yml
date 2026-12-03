@@ -201,61 +201,105 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
 
+  
   deploy:
     needs: build-push
-    if: github.ref == 'refs/heads/main'
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
     runs-on: ubuntu-latest
+
     permissions:
       contents: read
-    concurrency:
-      group: kraken-deploy-${{ github.repository_owner }}
-      cancel-in-progress: false
+
     steps:
-      - uses: actions/checkout@v7
-      - name: Kraken repo (render_dag.py)
+      - name: Checkout job
+        uses: actions/checkout@v7
+
+      - name: Check manifest
+        id: manifest
+        run: |
+          if [ -f kraken.yml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No manifest: deployment skipped."
+          fi
+
+      - name: Checkout Kraken
+        if: steps.manifest.outputs.exists == 'true'
         uses: actions/checkout@v7
         with:
-          repository: ${{ github.repository_owner }}/kraken
-          path: kraken
-      - name: deployments repo (deploy key)
+          repository: Kraken-Groupe-9/kraken
+          ref: ${{ job.workflow_sha }}
+          path: .kraken
+
+      - name: Checkout deployments
+        if: steps.manifest.outputs.exists == 'true'
         uses: actions/checkout@v7
         with:
-          repository: ${{ github.repository_owner }}/deployments
+          repository: Kraken-Groupe-9/deployments
+          ref: main
           ssh-key: ${{ secrets.KRAKEN_DEPLOY_KEY }}
           path: deployments
-      - name: Rendre le DAG et le pousser
-        env:
-          DAG_ID: ${{ github.event.repository.name }}
-          IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}
+
+      - name: Setup Python
+        if: steps.manifest.outputs.exists == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Generate DAG
+        if: steps.manifest.outputs.exists == 'true'
         run: |
-          set -euo pipefail
-          if [ ! -f kraken.yml ]; then
-            echo "Pas de kraken.yml : pas de déploiement"
-            exit 0
-          fi
-          pip install -q pyyaml==6.0.3
-          python3 kraken/scripts/render_dag.py \
+          pip install -r .kraken/requirements.txt
+
+          DAG_ID="${GITHUB_REPOSITORY##*/}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}"
+
+          python .kraken/scripts/render_dag.py \
             --manifest kraken.yml \
             --dag-id "$DAG_ID" \
-            --image "${IMAGE,,}" \
+            --image "$IMAGE" \
             --commit "$GITHUB_SHA" \
             --out-dir deployments/dags
+
+      - name: Commit and push DAG
+        if: steps.manifest.outputs.exists == 'true'
+        run: |
+          SOURCE_DIR="$PWD"
+
           cd deployments
+
           git config user.name "kraken-bot"
           git config user.email "kraken-bot@users.noreply.github.com"
+
           git add dags/
+
           if git diff --cached --quiet; then
-            echo "DAG inchangé"
+            echo "No deployment changes."
             exit 0
           fi
-          git commit -m "deploy ${DAG_ID} ${GITHUB_SHA}"
-          for essai in 1 2 3; do
-            if git pull --rebase -q origin main && git push -q origin HEAD:main; then
-              echo "DAG poussé (essai $essai)"
+
+          git commit -m "deploy ${GITHUB_REPOSITORY##*/} ${GITHUB_SHA}"
+
+          for attempt in 1 2 3; do
+            LATEST_SHA=$(git -C "$SOURCE_DIR" ls-remote origin refs/heads/main | cut -f1)
+
+            if [ "$LATEST_SHA" != "$GITHUB_SHA" ]; then
+              echo "A newer commit exists on main. Deployment cancelled."
+              exit 1
+            fi
+
+            if git pull --rebase origin main && git push origin main; then
+              echo "Deployment successful."
               exit 0
             fi
+
             git rebase --abort 2>/dev/null || true
-            sleep 5
+            echo "Retry $attempt/3"
+            sleep 2
           done
-          echo "Échec du push vers deployments après 3 essais"
+
+          echo "Deployment failed after 3 attempts."
           exit 1
